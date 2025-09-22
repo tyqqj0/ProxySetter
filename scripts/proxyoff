@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
+# shellcheck source=common.sh
+if [[ -f "$SCRIPT_DIR/common.sh" ]]; then
+  source "$SCRIPT_DIR/common.sh"
+elif [[ -f "/usr/local/lib/proxysetter/common.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "/usr/local/lib/proxysetter/common.sh"
+else
+  echo "common.sh not found. Please reinstall via sudo ./install.sh" >&2
+  exit 1
+fi
+
+SYSTEM_MODE=0
+GIT_SCOPE="--global"
+APT_FILE="/etc/apt/apt.conf.d/99proxy"
+DOCKER_DIR="/etc/systemd/system/docker.service.d"
+DOCKER_FILE="$DOCKER_DIR/http-proxy.conf"
+
+usage() {
+  cat <<USAGE
+Usage: proxyoff [--system]
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --system) SYSTEM_MODE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+require_root_if_system "$SYSTEM_MODE"
+
+if [[ $SYSTEM_MODE -eq 1 ]]; then GIT_SCOPE="--system"; fi
+
+# 1) Remove persistent envs
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  ENV_FILE="/etc/environment"
+  tmp=$(mktemp)
+  grep -v -E '^(http_proxy|https_proxy|all_proxy|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|no_proxy|NO_PROXY)=' "$ENV_FILE" > "$tmp" || true
+  install -m 0644 "$tmp" "$ENV_FILE"
+  rm -f "$tmp"
+else
+  for f in "$HOME/.bashrc" "$HOME/.profile"; do
+    if [[ -f "$f" ]]; then
+      sed -i '/^export \(http_proxy\|https_proxy\|all_proxy\|HTTP_PROXY\|HTTPS_PROXY\|ALL_PROXY\|no_proxy\|NO_PROXY\)=/d' "$f"
+    fi
+  done
+fi
+
+# 2) git un-proxy
+if command -v git >/dev/null 2>&1; then
+  git config $GIT_SCOPE --unset http.proxy || true
+  git config $GIT_SCOPE --unset https.proxy || true
+fi
+
+# 3) apt un-proxy (system)
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  rm -f "$APT_FILE"
+fi
+
+# 4) docker un-proxy (system)
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  rm -f "$DOCKER_FILE"
+  systemctl daemon-reload || true
+  restart_service_if_exists docker.service
+fi
+
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  echo "系统级代理已关闭。新开终端生效。APT/Docker 配置已移除。"
+else
+  echo "用户级代理已关闭。请新开终端或 source ~/.bashrc。"
+fi

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
+# shellcheck source=common.sh
+if [[ -f "$SCRIPT_DIR/common.sh" ]]; then
+  source "$SCRIPT_DIR/common.sh"
+elif [[ -f "/usr/local/lib/proxysetter/common.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "/usr/local/lib/proxysetter/common.sh"
+else
+  echo "common.sh not found. Please reinstall via sudo ./install.sh" >&2
+  exit 1
+fi
+
+SYSTEM_MODE=0
+GIT_SCOPE="--global" # or --system when SYSTEM_MODE=1
+APT_FILE="/etc/apt/apt.conf.d/99proxy"
+DOCKER_DIR="/etc/systemd/system/docker.service.d"
+DOCKER_FILE="$DOCKER_DIR/http-proxy.conf"
+
+HOST_OVERRIDE=""
+PORT_OVERRIDE=""
+SCHEME_OVERRIDE=""
+NO_PROXY_OVERRIDE=""
+
+usage() {
+  cat <<USAGE
+Usage: proxyon [--system] [--host HOST] [--port PORT] [--scheme http|socks5] [--no-proxy LIST]
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --system) SYSTEM_MODE=1; shift ;;
+    --host) HOST_OVERRIDE="$2"; shift 2 ;;
+    --port) PORT_OVERRIDE="$2"; shift 2 ;;
+    --scheme) SCHEME_OVERRIDE="$2"; shift 2 ;;
+    --no-proxy) NO_PROXY_OVERRIDE="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+require_root_if_system "$SYSTEM_MODE"
+load_config
+
+if [[ -n "$HOST_OVERRIDE" ]]; then PROXY_HOST="$HOST_OVERRIDE"; fi
+if [[ -n "$PORT_OVERRIDE" ]]; then PROXY_PORT="$PORT_OVERRIDE"; fi
+if [[ -n "$SCHEME_OVERRIDE" ]]; then PROXY_SCHEME="$SCHEME_OVERRIDE"; fi
+if [[ -n "$NO_PROXY_OVERRIDE" ]]; then NO_PROXY="$NO_PROXY_OVERRIDE"; fi
+
+PROXY_URL=$(build_proxy_url)
+if [[ -z "$PROXY_URL" ]]; then
+  echo "缺少 PROXY_HOST/PROXY_PORT，请在 ~/.proxysetter 或 /etc/proxysetter/config.env 中设置，或使用命令行参数。" >&2
+  exit 1
+fi
+
+if [[ $SYSTEM_MODE -eq 1 ]]; then GIT_SCOPE="--system"; fi
+
+# 1) Export persistent envs
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  # System-wide environment via /etc/environment
+  ENV_FILE="/etc/environment"
+  tmp=$(mktemp)
+  # Remove existing entries and append new ones
+  grep -v -E '^(http_proxy|https_proxy|all_proxy|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|no_proxy|NO_PROXY)=' "$ENV_FILE" > "$tmp" || true
+  cat >> "$tmp" <<EOT
+http_proxy=$PROXY_URL
+https_proxy=$PROXY_URL
+all_proxy=$PROXY_URL
+HTTP_PROXY=$PROXY_URL
+HTTPS_PROXY=$PROXY_URL
+ALL_PROXY=$PROXY_URL
+no_proxy=$NO_PROXY
+NO_PROXY=$NO_PROXY
+EOT
+  install -m 0644 "$tmp" "$ENV_FILE"
+  rm -f "$tmp"
+else
+  # User-level: write to ~/.bashrc and ~/.profile
+  for f in "$HOME/.bashrc" "$HOME/.profile"; do
+    touch "$f"
+    sed -i '/^export \(http_proxy\|https_proxy\|all_proxy\|HTTP_PROXY\|HTTPS_PROXY\|ALL_PROXY\|no_proxy\|NO_PROXY\)=/d' "$f"
+    cat >> "$f" <<EOT
+export http_proxy="$PROXY_URL"
+export https_proxy="$PROXY_URL"
+export all_proxy="$PROXY_URL"
+export HTTP_PROXY="$PROXY_URL"
+export HTTPS_PROXY="$PROXY_URL"
+export ALL_PROXY="$PROXY_URL"
+export no_proxy="$NO_PROXY"
+export NO_PROXY="$NO_PROXY"
+EOT
+  done
+fi
+
+# 2) git proxy
+if command -v git >/dev/null 2>&1; then
+  git config $GIT_SCOPE http.proxy "$PROXY_URL" || true
+  git config $GIT_SCOPE https.proxy "$PROXY_URL" || true
+fi
+
+# 3) apt proxy (system only makes sense)
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  cat > "$APT_FILE" <<EOT
+Acquire::http::Proxy "$PROXY_URL";
+Acquire::https::Proxy "$PROXY_URL";
+EOT
+fi
+
+# 4) docker daemon proxy (system)
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  ensure_dir "$DOCKER_DIR"
+  cat > "$DOCKER_FILE" <<EOT
+[Service]
+Environment="HTTP_PROXY=$PROXY_URL" "HTTPS_PROXY=$PROXY_URL" "NO_PROXY=$NO_PROXY"
+EOT
+  systemctl daemon-reload || true
+  restart_service_if_exists docker.service
+fi
+
+# 5) print hint
+if [[ $SYSTEM_MODE -eq 1 ]]; then
+  echo "系统级代理已开启。新开终端生效。APT/Docker 已配置。"
+else
+  echo "用户级代理已开启。请新开终端或 source ~/.bashrc。"
+fi
